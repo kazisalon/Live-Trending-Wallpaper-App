@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="288"
+    android:viewportHeight="288">
+    
+    <!-- Background -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M0,0h288v288h-288z"/>
+    
+    <!-- Live Dots Text -->
+    <group android:translateX="144" android:translateY="144">
+        <!-- L -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-60,-20 L-60,20 L-40,20 L-40,15 L-55,15 L-55,-20 Z"/>
+        <!-- I -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-35,-20 L-35,20 L-30,20 L-30,-20 Z"/>
+        <!-- V -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-25,-20 L-20,20 L-15,20 L-10,-20 L-15,-20 L-17.5,10 L-20,-20 Z"/>
+        <!-- E -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-5,-20 L-5,20 L15,20 L15,15 L0,15 L0,2 L10,2 L10,-3 L0,-3 L0,-15 L15,-15 L15,-20 Z"/>
+        
+        <!-- Dots (Green accent) -->
+        <path
+            android:fillColor="#00D084"
+            android:pathData="M25,0 m-4,0 a4,4 0 1,1 8,0 a4,4 0 1,1 -8,0"/>
+        <path
+            android:fillColor="#00D084"
+            android:pathData="M40,0 m-4,0 a4,4 0 1,1 8,0 a4,4 0 1,1 -8,0"/>
+        <path
+            android:fillColor="#00D084"
+            android:pathData="M55,0 m-4,0 a4,4 0 1,1 8,0 a4,4 0 1,1 -8,0"/>
+    </group>
+</vector>
