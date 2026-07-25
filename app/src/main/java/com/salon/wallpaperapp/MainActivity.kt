@@ -4,11 +4,16 @@ import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.animation.core.animateFloatAsState
@@ -44,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.work.*
-import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
 /**
@@ -58,11 +62,19 @@ class MainActivity : ComponentActivity() {
         val splashScreen = installSplashScreen()
         
         super.onCreate(savedInstanceState)
-        
+
+        com.google.android.gms.ads.MobileAds.initialize(this)
+        InterstitialAdManager.preload(this)
+
         // Ensure background updates are correctly scheduled whenever app opens
         // We use force=true here to "kick" the system in case it killed our worker
         WorkScheduler.scheduleNextUpdate(this, force = true)
-        
+
+        // We deliberately never trigger the OS "ignore battery optimizations" dialog
+        // automatically - it reads as alarming to a first-time user and hurts trust.
+        // It's only ever shown reactively, from the in-app "Fix" card, and only once
+        // we have evidence an update was actually missed. See daysSinceLastBackgroundUpdate().
+
         setContent {
             YearCalendarTheme {
                 YearCalendarSettingsScreen()
@@ -99,7 +111,10 @@ class MainActivity : ComponentActivity() {
         var showPreview by remember { mutableStateOf(false) } // Preview screen state
         var showAbout by remember { mutableStateOf(false) } // About screen state
         var showPrivacyPolicy by remember { mutableStateOf(false) } // Privacy Policy screen state
-        
+        var showCalendarTypeList by remember { mutableStateOf(false) } // Calendar Type picker state
+        var configuringType by remember { mutableStateOf<CalendarType?>(null) } // Calendar Type config form
+        var calendarDataTick by remember { mutableStateOf(0) } // bumped to force stats to re-read prefs
+
         // Color options
         val colorOptions = listOf(
             "#DC143C", // Deep Red
@@ -107,20 +122,50 @@ class MainActivity : ComponentActivity() {
             "#00C853", // Emerald Green
             "#FFD600"  // Golden Yellow
         )
-        
-        var selectedColorHex by remember { 
-            mutableStateOf(prefs.getString("accent_color", "#DC143C") ?: "#DC143C") 
+
+        var selectedColorHex by remember {
+            mutableStateOf(prefs.getString("accent_color", "#DC143C") ?: "#DC143C")
         }
-        
+
         val accentColor = Color(android.graphics.Color.parseColor(selectedColorHex))
 
-        // Get current year statistics
-        val calendar = Calendar.getInstance()
-        val currentYear = calendar.get(Calendar.YEAR)
-        val dayOfYear = calendar.get(Calendar.DAY_OF_YEAR)
-        val totalDaysInYear = if (isLeapYear(currentYear)) 366 else 365
-        val daysRemaining = totalDaysInYear - dayOfYear
-        val percentComplete = (dayOfYear.toFloat() / totalDaysInYear * 100).toInt()
+        // Track whether background updates are actually exempt from battery optimization,
+        // refreshed on resume in case the user just came back from the system settings screen.
+        var isBatteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
+        val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    isBatteryExempt = isIgnoringBatteryOptimizations()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        val staticWallpaperActive = prefs.getInt("static_wallpaper_target", 0) != 0
+        // Only treat background updates as "unreliable" once we have real evidence -
+        // i.e. a scheduled update was actually missed - not just because the OS-level
+        // exemption hasn't been granted yet (most devices don't need it at all).
+        val updateWasMissed = remember(calendarDataTick) { daysSinceLastBackgroundUpdate(prefs) > 1 }
+
+        // Make the hardware/gesture back button mirror the in-app back arrows instead of
+        // closing the app. Each handler is only active while its screen is showing, and
+        // steps back to exactly what its on-screen arrow button does.
+        BackHandler(enabled = showWorkConfirmation != null) { showWorkConfirmation = null }
+        BackHandler(enabled = showPicker) { showPicker = false }
+        BackHandler(enabled = showPreview) { showPreview = false }
+        BackHandler(enabled = showAbout) { showAbout = false }
+        BackHandler(enabled = showPrivacyPolicy) { showPrivacyPolicy = false }
+        BackHandler(enabled = showCalendarTypeList) { showCalendarTypeList = false }
+        BackHandler(enabled = configuringType != null) { configuringType = null }
+
+        // Current calendar type + its computed grid stats (Year, Lifespan, Goal, Relationship, Birthday)
+        val calendarType = remember(calendarDataTick) { CalendarCalculator.currentType(context) }
+        val calendarData = remember(calendarDataTick) { CalendarCalculator.compute(context) }
+        val progressFraction = if (calendarData.totalUnits > 0) {
+            calendarData.elapsedUnits.toFloat() / calendarData.totalUnits
+        } else 0f
+        val unitsRemaining = (calendarData.totalUnits - calendarData.elapsedUnits).coerceAtLeast(0)
 
         Box(
             modifier = Modifier
@@ -135,7 +180,7 @@ class MainActivity : ComponentActivity() {
                 )
                 .systemBarsPadding()
         ) {
-            if (!showPreview && !showAbout && !showPrivacyPolicy) {
+            if (!showPreview && !showAbout && !showPrivacyPolicy && !showCalendarTypeList && configuringType == null) {
                 // Main Settings Screen
                 Column(
                     modifier = Modifier
@@ -184,16 +229,89 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Text(
-                    text = "Year Calendar Wallpaper",
+                    text = "${calendarType.displayName} Calendar Wallpaper",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Normal,
                     color = accentColor.copy(alpha = 0.85f),
                     letterSpacing = 1.sp,
-                    modifier = Modifier.padding(bottom = 28.dp)
+                    modifier = Modifier.padding(bottom = 16.dp)
                 )
 
+                // Calendar Type Selector
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp)
+                        .border(
+                            width = 1.dp,
+                            color = Color.White.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(16.dp)
+                        ),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E).copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(16.dp),
+                    onClick = { showCalendarTypeList = true }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Calendar Type",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFAAAAAA),
+                                letterSpacing = 0.5.sp
+                            )
+                            Text(
+                                text = calendarType.displayName,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        Text(text = "Change", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = accentColor)
+                    }
+                }
 
-                // Current Year Info - Glassmorphism Card
+                // Background Updates Reminder - only shown once we have real evidence an
+                // update was actually missed. Most users never see this card at all.
+                if (staticWallpaperActive && !isBatteryExempt && updateWasMissed) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                            .border(1.dp, accentColor.copy(alpha = 0.4f), RoundedCornerShape(16.dp)),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E).copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(16.dp),
+                        onClick = { requestIgnoreBatteryOptimizations() }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "A wallpaper update was missed",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Your phone's battery saver may be blocking daily updates. Tap to allow this app to run in the background.",
+                                    fontSize = 12.sp,
+                                    color = Color.White.copy(alpha = 0.6f),
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                            Text(text = "Fix", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = accentColor)
+                        }
+                    }
+                }
+
+                // Current Progress Info - Glassmorphism Card
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -225,7 +343,7 @@ class MainActivity : ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Current Year",
+                                text = calendarType.displayName.uppercase(),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color(0xFFAAAAAA),
@@ -234,15 +352,16 @@ class MainActivity : ComponentActivity() {
                             )
 
                             Text(
-                                text = "$currentYear",
+                                text = calendarData.title,
                                 fontSize = 28.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White,
+                                textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(bottom = 12.dp)
                             )
 
                             LinearProgressIndicator(
-                                progress = dayOfYear.toFloat() / totalDaysInYear,
+                                progress = progressFraction,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(6.dp)
@@ -252,7 +371,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             Text(
-                                text = "$percentComplete% Complete",
+                                text = calendarData.bottomText,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accentColor.copy(alpha = 0.9f),
@@ -347,7 +466,7 @@ class MainActivity : ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Days Lived",
+                                text = "${unitLabel(calendarType)} Elapsed",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color(0xFFAAAAAA),
@@ -356,7 +475,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             Text(
-                                text = "$dayOfYear",
+                                text = "${calendarData.elapsedUnits}",
                                 fontSize = 24.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White
@@ -391,7 +510,7 @@ class MainActivity : ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Days Left",
+                                text = "${unitLabel(calendarType)} Left",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color(0xFFAAAAAA),
@@ -400,7 +519,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             Text(
-                                text = "$daysRemaining",
+                                text = "$unitsRemaining",
                                 fontSize = 24.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = accentColor
@@ -437,7 +556,7 @@ class MainActivity : ComponentActivity() {
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "\"Make each day count. You have $daysRemaining days left in $currentYear.\"",
+                            text = "\"${calendarData.bottomText}\"",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                             color = Color.White.copy(alpha = 0.95f),
@@ -489,6 +608,10 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                BannerAdView()
                 }
             } else if (showPreview) {
                 // Preview Screen
@@ -516,6 +639,40 @@ class MainActivity : ComponentActivity() {
                     onBack = { showPrivacyPolicy = false },
                     accentColor = accentColor
                 )
+            } else if (showCalendarTypeList) {
+                // Calendar Type Picker Screen
+                CalendarTypeListScreen(
+                    currentType = calendarType,
+                    accentColor = accentColor,
+                    onBack = { showCalendarTypeList = false },
+                    onSelectType = { type ->
+                        showCalendarTypeList = false
+                        if (type == CalendarType.YEAR) {
+                            prefs.edit().putString(CalendarCalculator.KEY_CALENDAR_TYPE, type.key).apply()
+                            calendarDataTick++
+                            if (prefs.getInt("static_wallpaper_target", 0) != 0) {
+                                setStaticWallpaper(prefs.getInt("static_wallpaper_target", 0), selectedColorHex)
+                            }
+                        } else {
+                            configuringType = type
+                        }
+                    }
+                )
+            } else if (configuringType != null) {
+                // Calendar Type Configuration Screen
+                CalendarTypeConfigScreen(
+                    type = configuringType!!,
+                    accentColor = accentColor,
+                    onBack = { configuringType = null },
+                    onSave = {
+                        configuringType = null
+                        calendarDataTick++
+                        val target = prefs.getInt("static_wallpaper_target", 0)
+                        if (target != 0) {
+                            setStaticWallpaper(target, selectedColorHex)
+                        }
+                    }
+                )
             }
         }
 
@@ -538,6 +695,7 @@ class MainActivity : ComponentActivity() {
                 onConfirm = {
                     showWorkConfirmation = null
                     setStaticWallpaper(target, selectedColorHex)
+                    maybeShowInterstitialAfterApply()
                 },
                 accentColor = accentColor
             )
@@ -560,7 +718,7 @@ class MainActivity : ComponentActivity() {
         
         // Render wallpaper bitmap
         val wallpaperBitmap = remember(accentColorHex) {
-            WallpaperRenderer.renderWallpaper(screenWidth, screenHeight, accentColorHex)
+            WallpaperRenderer.renderWallpaper(context, screenWidth, screenHeight, accentColorHex)
         }
         
         Box(
@@ -754,7 +912,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "To keep your calendar accurate, the app will automatically refresh the wallpaper once per day at midnight.\n\nThis only takes a moment and won't run continuously.\n\nContinue?",
                     color = Color(0xFFD1D1D6)
-                ) 
+                )
             },
             confirmButton = {
                 TextButton(onClick = onConfirm) {
@@ -1072,6 +1230,7 @@ class MainActivity : ComponentActivity() {
 
             // Render and set immediately
             val bitmap = WallpaperRenderer.renderWallpaper(
+                this,
                 displayMetrics.widthPixels,
                 displayMetrics.heightPixels,
                 accentColorHex
@@ -1111,9 +1270,77 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Checks if a year is a leap year
+     * Shows the preloaded interstitial after the user explicitly taps through
+     * "Apply Wallpaper" - a natural completion point, not an interruption. Frequency
+     * capped (skip the first apply, then every 3rd after that) so it doesn't punish
+     * new users on their very first action or fatigue frequent color/type tinkerers.
      */
-    private fun isLeapYear(year: Int): Boolean {
-        return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    private fun maybeShowInterstitialAfterApply() {
+        val prefs = getSharedPreferences("wallpaper_prefs", MODE_PRIVATE)
+        val applyCount = prefs.getInt("wallpaper_apply_count", 0) + 1
+        prefs.edit().putInt("wallpaper_apply_count", applyCount).apply()
+
+        if (applyCount > 1 && applyCount % 3 == 0) {
+            InterstitialAdManager.showIfReady(this)
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return powerManager.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    /**
+     * How many days ago the static wallpaper last refreshed, based on the "last_update_day_key"
+     * DailyWallpaperWorker/setStaticWallpaper stamp on every successful run. Returns a large
+     * number if it's never run at all, so a freshly-enabled schedule doesn't look "missed".
+     */
+    private fun daysSinceLastBackgroundUpdate(prefs: android.content.SharedPreferences): Int {
+        val key = prefs.getString("last_update_day_key", null) ?: return 0
+        val parts = key.split("_")
+        val year = parts.getOrNull(0)?.toIntOrNull() ?: return 0
+        val dayOfYear = parts.getOrNull(1)?.toIntOrNull() ?: return 0
+
+        val lastUpdate = java.util.Calendar.getInstance().apply {
+            clear()
+            set(java.util.Calendar.YEAR, year)
+            set(java.util.Calendar.DAY_OF_YEAR, dayOfYear)
+        }
+        val diffMillis = System.currentTimeMillis() - lastUpdate.timeInMillis
+        return (diffMillis / (24 * 60 * 60 * 1000)).toInt()
+    }
+
+    /**
+     * Asks the OS to exempt this app from battery-optimization/Doze restrictions.
+     *
+     * Root cause of "updates some days but not others, differs per device": OEM
+     * background-execution managers (Honor/Huawei Magic UI & EMUI, MIUI, ColorOS,
+     * FuntouchOS, One UI) suspend WorkManager's JobScheduler jobs for apps that
+     * aren't exempted, especially once the app hasn't been opened in a while. This
+     * is why manually opening the app "fixes" it instantly — that's a foreground
+     * run, not a background one. Without this exemption, no amount of WorkManager
+     * retry/backoff tuning can make daily background updates reliable.
+     */
+    private fun requestIgnoreBatteryOptimizations() {
+        if (isIgnoringBatteryOptimizations()) return
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            // Some OEM ROMs (notably older MIUI builds) block this intent entirely.
+            // Fall back to the general battery optimization settings list.
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (e2: Exception) {
+                e2.printStackTrace()
+            }
+        }
+    }
+
+    private fun unitLabel(type: CalendarType): String = when (type) {
+        CalendarType.LIFESPAN -> "Weeks"
+        else -> "Days"
     }
 }

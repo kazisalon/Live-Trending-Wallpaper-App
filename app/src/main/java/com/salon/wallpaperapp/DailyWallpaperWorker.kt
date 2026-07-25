@@ -49,6 +49,7 @@ class DailyWallpaperWorker(
             }
 
             val bitmap = WallpaperRenderer.renderWallpaper(
+                applicationContext,
                 displayMetrics.widthPixels,
                 displayMetrics.heightPixels,
                 accentColor
